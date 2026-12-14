@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' https: data: blob:; connect-src https://api.pcloud.com https://eapi.pcloud.com; base-uri 'none'">
+  <meta name="referrer" content="no-referrer">
+  <title>Albums photo</title>
+  <link rel="stylesheet" href="style.css">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E%F0%9F%93%B7%3C/text%3E%3C/svg%3E">
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="#/">📷 Albums</a>
+    <nav class="topnav" id="topnav" hidden>
+      <a href="#/">Albums</a>
+      <a href="#/browse/0">Explorer pCloud</a>
+      <button type="button" class="link" id="btn-settings" title="Réglages">⚙︎</button>
+    </nav>
+  </header>
+
+  <main id="view" aria-live="polite"></main>
+
+  <!-- Visionneuse plein écran -->
+  <div class="viewer" id="viewer" hidden>
+    <div class="viewer-stage" id="viewer-stage">
+      <img id="viewer-img" alt="" draggable="false">
+      <div class="viewer-spinner" id="viewer-spinner" hidden></div>
+    </div>
+    <button type="button" class="vbtn vprev" id="v-prev" title="Précédente (←)">‹</button>
+    <button type="button" class="vbtn vnext" id="v-next" title="Suivante (→)">›</button>
+    <div class="viewer-bar">
+      <span class="viewer-caption" id="viewer-caption"></span>
+      <span class="viewer-tools">
+        <button type="button" class="vbtn small" id="v-zoomout" title="Zoom arrière (-)">−</button>
+        <button type="button" class="vbtn small" id="v-zoomin" title="Zoom avant (+)">+</button>
+        <button type="button" class="vbtn small" id="v-play" title="Diaporama (espace)">▶</button>
+        <a class="vbtn small" id="v-orig" title="Ouvrir l'original" target="_blank" rel="noopener noreferrer">⤓</a>
+        <button type="button" class="vbtn small" id="v-close" title="Fermer (Échap)">✕</button>
+      </span>
+    </div>
+  </div>
+
+  <dialog id="dlg"><form method="dialog" id="dlg-form"></form></dialog>
+  <div class="toast" id="toast" hidden></div>
+
+  <script src="config.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
