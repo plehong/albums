@@ -88,7 +88,7 @@ async function api(method, params = {}, { body, raw } = {}) {
   if (raw) return res;
   const json = await res.json();
   if (json.result !== 0) {
-    if ([1000, 2000, 2094, 2095].includes(json.result)) { toast("Session expirée, reconnectez-vous.", true); logout(); }
+    if ([2094, 2095].includes(json.result)) { toast("Session expirée, reconnectez-vous.", true); logout(); }
     throw new ApiError(json.result, json.error);
   }
   return json;
@@ -194,13 +194,15 @@ async function originalUrl(fileid) {
 const albumsPath = () => CFG.appFolder.replace(/\/$/, "") + "/" + CFG.albumsFile;
 
 async function loadAlbums() {
-  const res = await api("gettextfile", { path: albumsPath() }, { raw: true });
-  const text = await res.text();
-  let data;
-  try { data = JSON.parse(text); } catch { throw new Error("albums.json illisible (JSON invalide)"); }
-  if (typeof data.result === "number" && !data.albums) {
-    if ([2002, 2009, 2005].includes(data.result)) data = null; // pas encore créé
-    else throw new ApiError(data.result, data.error);
+  // gettextfile n'accepte pas toujours les jetons OAuth : on passe par un lien de téléchargement.
+  let data = null;
+  try {
+    const link = await api("getfilelink", { path: albumsPath() });
+    const res = await fetch("https://" + link.hosts[0] + link.path, { cache: "no-store" });
+    if (!res.ok) throw new Error("téléchargement impossible (" + res.status + ")");
+    try { data = JSON.parse(await res.text()); } catch { throw new Error("albums.json illisible (JSON invalide)"); }
+  } catch (e) {
+    if (!(e instanceof ApiError && [2002, 2005, 2009].includes(e.code))) throw e; // pas encore créé : normal
   }
   S.data = data && Array.isArray(data.albums) ? data : { version: 1, albums: [] };
 }
@@ -774,7 +776,11 @@ async function route() {
   if (!S.data) {
     view.innerHTML = `<div class="loading">Chargement des albums…</div>`;
     try { await loadAlbums(); }
-    catch (e) { view.innerHTML = `<p class="empty">Impossible de lire ${esc(albumsPath())}&nbsp;: ${esc(e.message)}</p>`; return; }
+    catch (e) {
+      view.innerHTML = `<p class="empty">Impossible de lire ${esc(albumsPath())}&nbsp;: ${esc(e.message)}${e.code ? " (code " + e.code + ")" : ""}<br><br><button class="btn" id="relog">Se reconnecter</button></p>`;
+      $("#relog").onclick = logout;
+      return;
+    }
   }
   const [path, query] = location.hash.slice(1).split("?");
   const parts = path.split("/").filter(Boolean);
