@@ -12,7 +12,7 @@ const CFG = Object.assign({ clientId: "", appFolder: "/Albums-app", albumsFile: 
 const LS = {
   token: "albums.token", host: "albums.host", clientId: "albums.clientId", state: "albums.oauthState",
 };
-const WRITE_METHODS = new Set(["createfolderifnotexists", "uploadfile"]);
+const WRITE_METHODS = new Set(["createfolderifnotexists", "uploadfile", "getfilepublink"]);
 const IMG_EXT_BROWSER = /\.(jpe?g|png|gif|webp|avif|bmp)$/i;
 const ORIGINAL_MAX_BYTES = 20 * 1024 * 1024;
 const THUMB_GRID = "400x400";
@@ -185,14 +185,35 @@ async function flushThumbs() {
 /* --- Contenu d'un fichier ---
  * pCloud interdit getfilelink et gettextfile aux applis web (referer limité à pcloud.com).
  * getzip, lui, est accepté : on télécharge un zip d'un seul fichier et on le décompresse ici. */
-async function fetchFileBlob(fileid, type = "") {
+async function getZipBytes(fileid) {
+  const asErr = (u8) => {
+    let j; try { j = JSON.parse(new TextDecoder().decode(u8)); } catch { return new Error("réponse inattendue de pCloud"); }
+    const e = new ApiError(j.result, j.error); e.method = "getzip"; return e;
+  };
+  const isZip = (u8) => u8[0] === 0x50 && u8[1] === 0x4b;
+  // 1) jeton dans l'en-tête Authorization (le paramètre access_token est ignoré par getzip)
+  let firstErr;
+  try {
+    const res = await fetch(`https://${S.host}/getzip?fileids=${fileid}`, { headers: { Authorization: "Bearer " + S.token } });
+    const u8 = new Uint8Array(await res.arrayBuffer());
+    if (isZip(u8)) return u8;
+    firstErr = asErr(u8);
+  } catch (e) { firstErr = e; }
+  // 2) jeton en paramètre
   const res = await api("getzip", { fileids: String(fileid) }, { raw: true });
-  const buf = await res.arrayBuffer();
-  const u8 = new Uint8Array(buf);
-  if (!(u8[0] === 0x50 && u8[1] === 0x4b)) {           // pas un zip : réponse d'erreur JSON
-    let j; try { j = JSON.parse(new TextDecoder().decode(u8)); } catch { throw new Error("réponse inattendue de pCloud"); }
-    const err = new ApiError(j.result, j.error); err.method = "getzip"; throw err;
-  }
+  const u8 = new Uint8Array(await res.arrayBuffer());
+  if (isZip(u8)) return u8;
+  const e = asErr(u8);
+  e.message += " [en-tête : " + (firstErr && firstErr.message) + "]";
+  throw e;
+}
+
+async function fetchFileBlob(fileid, type = "") {
+  return unzipFirst(await getZipBytes(fileid), type);
+}
+
+async function unzipFirst(u8, type = "") {
+  const buf = u8.buffer;
   const dv = new DataView(buf);
   let eocd = -1;
   for (let i = buf.byteLength - 22; i >= Math.max(0, buf.byteLength - 65557); i--)
@@ -219,6 +240,25 @@ const mimeOf = (name) => MIME[(name.split(".").pop() || "").toLowerCase()] || "a
 
 const albumsPath = () => CFG.appFolder.replace(/\/$/, "") + "/" + CFG.albumsFile;
 
+/** Lit un fichier du compte de l'appli. Si getzip refuse le jeton OAuth, passe par un lien
+ * public (non devinable) sur ce seul fichier, lu ensuite sans authentification. */
+async function readOwnFileText(fileid) {
+  try { return await (await fetchFileBlob(fileid)).text(); }
+  catch (e) { if (!(e instanceof ApiError && e.code === 1000)) throw e; }
+  let code = (await api("listpublinks")).publinks?.find((l) => l.metadata && l.metadata.fileid === fileid)?.code;
+  if (!code) {
+    api._writeAllowed = true;
+    try { code = (await api("getfilepublink", { fileid })).code; } finally { api._writeAllowed = false; }
+  }
+  const res = await fetch(`https://${S.host}/getpubzip?code=${encodeURIComponent(code)}`, { cache: "no-store" });
+  const u8 = new Uint8Array(await res.arrayBuffer());
+  if (!(u8[0] === 0x50 && u8[1] === 0x4b)) {
+    let j = {}; try { j = JSON.parse(new TextDecoder().decode(u8)); } catch {}
+    const e = new ApiError(j.result, j.error || "lecture via lien public impossible"); e.method = "getpubzip"; throw e;
+  }
+  return (await unzipFirst(u8)).text();
+}
+
 async function loadAlbums() {
   let data = null;
   try {
@@ -227,7 +267,7 @@ async function loadAlbums() {
     S.appFolderId = r.metadata.folderid;
     const f = (r.metadata.contents || []).find((c) => !c.isfolder && c.name === CFG.albumsFile);
     if (f) {
-      const text = await (await fetchFileBlob(f.fileid)).text();
+      const text = await readOwnFileText(f.fileid);
       try { data = JSON.parse(text); } catch { throw new Error("albums.json illisible (JSON invalide)"); }
     }
   } catch (e) {
