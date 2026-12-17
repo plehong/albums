@@ -1,9 +1,9 @@
 /* Albums photo au-dessus de pCloud — appli 100 % navigateur.
  *
- * Règle de sécurité : l'appli ne fait que des LECTURES, sauf deux méthodes
- * d'écriture (createfolderifnotexists, uploadfile), appelées uniquement par
- * saveAlbums() et uniquement dans le dossier de l'appli, après vérification
- * que ce dossier appartient bien au compte connecté (ismine).
+ * Règle de sécurité : l'appli ne fait que des LECTURES sur les photos. Les seules méthodes
+ * d'écriture (createfolderifnotexists, createfolder, uploadfile, deletefolderrecursive) sont
+ * verrouillées et n'agissent que dans /Albums-app/db, après vérification que ce dossier
+ * appartient au compte connecté (ismine).
  */
 "use strict";
 
@@ -12,9 +12,7 @@ const CFG = Object.assign({ clientId: "", appFolder: "/Albums-app", albumsFile: 
 const LS = {
   token: "albums.token", host: "albums.host", clientId: "albums.clientId", state: "albums.oauthState",
 };
-const WRITE_METHODS = new Set(["createfolderifnotexists", "uploadfile", "getfilepublink"]);
-const IMG_EXT_BROWSER = /\.(jpe?g|png|gif|webp|avif|bmp)$/i;
-const ORIGINAL_MAX_BYTES = 20 * 1024 * 1024;
+const WRITE_METHODS = new Set(["createfolderifnotexists", "createfolder", "uploadfile", "deletefolderrecursive"]);
 const THUMB_GRID = "400x400";
 const THUMB_LARGE = "2048x1024";
 
@@ -22,7 +20,7 @@ const S = {
   token: localStorage.getItem(LS.token),
   host: localStorage.getItem(LS.host) || "api.pcloud.com",
   data: null,            // contenu de albums.json
-  appFolderId: null,
+  dbFolderId: null,
   folders: new Map(),    // folderid -> metadata (sans contenu)
   listing: new Map(),    // "folderid|recursive" -> Promise<images[]>
   resolved: new Map(),   // albumId -> Promise<items[]>
@@ -182,113 +180,88 @@ async function flushThumbs() {
   }
 }
 
-/* --- Contenu d'un fichier ---
- * pCloud interdit getfilelink et gettextfile aux applis web (referer limité à pcloud.com).
- * getzip, lui, est accepté : on télécharge un zip d'un seul fichier et on le décompresse ici. */
-async function getZipBytes(fileid) {
-  const asErr = (u8) => {
-    let j; try { j = JSON.parse(new TextDecoder().decode(u8)); } catch { return new Error("réponse inattendue de pCloud"); }
-    const e = new ApiError(j.result, j.error); e.method = "getzip"; return e;
-  };
-  const isZip = (u8) => u8[0] === 0x50 && u8[1] === 0x4b;
-  // 1) jeton dans l'en-tête Authorization (le paramètre access_token est ignoré par getzip)
-  let firstErr;
-  try {
-    const res = await fetch(`https://${S.host}/getzip?fileids=${fileid}`, { headers: { Authorization: "Bearer " + S.token } });
-    const u8 = new Uint8Array(await res.arrayBuffer());
-    if (isZip(u8)) return u8;
-    firstErr = asErr(u8);
-  } catch (e) { firstErr = e; }
-  // 2) jeton en paramètre
-  const res = await api("getzip", { fileids: String(fileid) }, { raw: true });
-  const u8 = new Uint8Array(await res.arrayBuffer());
-  if (isZip(u8)) return u8;
-  const e = asErr(u8);
-  e.message += " [en-tête : " + (firstErr && firstErr.message) + "]";
-  throw e;
-}
-
-async function fetchFileBlob(fileid, type = "") {
-  return unzipFirst(await getZipBytes(fileid), type);
-}
-
-async function unzipFirst(u8, type = "") {
-  const buf = u8.buffer;
-  const dv = new DataView(buf);
-  let eocd = -1;
-  for (let i = buf.byteLength - 22; i >= Math.max(0, buf.byteLength - 65557); i--)
-    if (dv.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
-  if (eocd < 0) throw new Error("zip illisible");
-  const cd = dv.getUint32(eocd + 16, true);
-  const method = dv.getUint16(cd + 10, true);
-  const csize = dv.getUint32(cd + 20, true);
-  const loc = dv.getUint32(cd + 42, true);
-  const start = loc + 30 + dv.getUint16(loc + 26, true) + dv.getUint16(loc + 28, true);
-  const data = new Blob([u8.subarray(start, start + csize)]);
-  if (method === 0) return new Blob([data], { type });
-  if (method !== 8) throw new Error("compression zip non gérée (" + method + ")");
-  const out = await new Response(data.stream().pipeThrough(new DecompressionStream("deflate-raw"))).blob();
-  return new Blob([out], { type });
-}
-
-const MIME = { jpg: "image/jpeg", jpeg: "image/jpeg", png: "image/png", gif: "image/gif", webp: "image/webp", avif: "image/avif", bmp: "image/bmp" };
-const mimeOf = (name) => MIME[(name.split(".").pop() || "").toLowerCase()] || "application/octet-stream";
-
 /* ------------------------------------------------------------------ */
-/* albums.json : seul fichier lu ET écrit                              */
+/* Albums : seul contenu écrit, dans /Albums-app/db                              */
 /* ------------------------------------------------------------------ */
 
-const albumsPath = () => CFG.appFolder.replace(/\/$/, "") + "/" + CFG.albumsFile;
+const albumsPath = () => CFG.appFolder.replace(/\/$/, "") + "/db";
 
-/** Lit un fichier du compte de l'appli. Si getzip refuse le jeton OAuth, passe par un lien
- * public (non devinable) sur ce seul fichier, lu ensuite sans authentification. */
-async function readOwnFileText(fileid) {
-  try { return await (await fetchFileBlob(fileid)).text(); }
-  catch (e) { if (!(e instanceof ApiError && e.code === 1000)) throw e; }
-  let code = (await api("listpublinks")).publinks?.find((l) => l.metadata && l.metadata.fileid === fileid)?.code;
-  if (!code) {
-    api._writeAllowed = true;
-    try { code = (await api("getfilepublink", { fileid })).code; } finally { api._writeAllowed = false; }
-  }
-  const res = await fetch(`https://${S.host}/getpubzip?code=${encodeURIComponent(code)}`, { cache: "no-store" });
-  const u8 = new Uint8Array(await res.arrayBuffer());
-  if (!(u8[0] === 0x50 && u8[1] === 0x4b)) {
-    let j = {}; try { j = JSON.parse(new TextDecoder().decode(u8)); } catch {}
-    const e = new ApiError(j.result, j.error || "lecture via lien public impossible"); e.method = "getpubzip"; throw e;
-  }
-  return (await unzipFirst(u8)).text();
+/* Stockage des albums.
+ * pCloud interdit aux applis web toute lecture du CONTENU d'un fichier (gettextfile, getfilelink,
+ * getzip, liens publics). Seul le listing des dossiers est permis. Le JSON des albums est donc
+ * encodé (base64url) et découpé dans les NOMS de petits fichiers, rangés dans un dossier par
+ * version : /Albums-app/db/g<horodatage>/<n°>.<morceau>, plus un marqueur end.<nombre>.
+ * À chaque enregistrement on écrit une nouvelle version complète, puis on supprime les anciennes. */
+const DB_DIR = () => CFG.appFolder.replace(/\/$/, "") + "/db";
+const CHUNK = 120;
+const b64u = {
+  enc(str) {
+    const bytes = new TextEncoder().encode(str);
+    let bin = ""; for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+    return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  },
+  dec(s) {
+    const bin = atob(s.replace(/-/g, "+").replace(/_/g, "/"));
+    return new TextDecoder().decode(Uint8Array.from(bin, (c) => c.charCodeAt(0)));
+  },
+};
+
+function decodeGeneration(folder) {
+  const files = (folder.contents || []).filter((c) => !c.isfolder).map((c) => c.name);
+  const end = files.find((n) => /^end\.\d+$/.test(n));
+  if (!end) return null;
+  const count = Number(end.split(".")[1]);
+  const parts = new Map();
+  for (const n of files) { const m = /^(\d{5})\.([A-Za-z0-9_-]+)$/.exec(n); if (m) parts.set(Number(m[1]), m[2]); }
+  let str = "";
+  for (let i = 0; i < count; i++) { if (!parts.has(i)) return null; str += parts.get(i); }
+  return JSON.parse(b64u.dec(str));
 }
 
 async function loadAlbums() {
   let data = null;
   try {
-    const r = await api("listfolder", { path: CFG.appFolder });
+    const r = await api("listfolder", { path: DB_DIR(), recursive: 1 });
     if (r.metadata.ismine === false) throw new Error("le dossier de l'appli n'appartient pas à ce compte");
-    S.appFolderId = r.metadata.folderid;
-    const f = (r.metadata.contents || []).find((c) => !c.isfolder && c.name === CFG.albumsFile);
-    if (f) {
-      const text = await readOwnFileText(f.fileid);
-      try { data = JSON.parse(text); } catch { throw new Error("albums.json illisible (JSON invalide)"); }
-    }
+    S.dbFolderId = r.metadata.folderid;
+    const gens = (r.metadata.contents || []).filter((c) => c.isfolder && /^g[0-9a-z]+$/.test(c.name))
+      .sort((x, y) => (x.name < y.name ? 1 : -1));
+    for (const g of gens) { try { data = decodeGeneration(g); } catch { data = null; } if (data) break; }
   } catch (e) {
-    if (!(e instanceof ApiError && [2002, 2005].includes(e.code))) throw e; // dossier pas encore créé : normal
+    if (!(e instanceof ApiError && [2002, 2005].includes(e.code))) throw e; // pas encore créé : normal
   }
   S.data = data && Array.isArray(data.albums) ? data : { version: 1, albums: [] };
 }
 
-async function saveAlbums() {
+let saving = Promise.resolve();
+function saveAlbums() { saving = saving.catch(() => {}).then(doSave); return saving; }
+
+async function doSave() {
   S.data.updated = new Date().toISOString();
   api._writeAllowed = true;
   try {
-    if (S.appFolderId == null) {
+    if (S.dbFolderId == null) {
       const r = await api("createfolderifnotexists", { path: CFG.appFolder });
-      if (r.metadata.ismine === false)
-        throw new Error("Le dossier de l'appli n'appartient pas à ce compte : écriture refusée.");
-      S.appFolderId = r.metadata.folderid;
+      if (r.metadata.ismine === false) throw new Error("Le dossier de l'appli n'appartient pas à ce compte : écriture refusée.");
+      const d = await api("createfolderifnotexists", { folderid: r.metadata.folderid, name: "db" });
+      if (d.metadata.ismine === false) throw new Error("Dossier db étranger : écriture refusée.");
+      S.dbFolderId = d.metadata.folderid;
     }
+    const enc = b64u.enc(JSON.stringify(S.data));
+    const n = Math.ceil(enc.length / CHUNK);
+    const gen = "g" + Date.now().toString(36).padStart(9, "0");
+    const g = await api("createfolder", { folderid: S.dbFolderId, name: gen });
     const fd = new FormData();
-    fd.append("file", new Blob([JSON.stringify(S.data, null, 1)], { type: "application/json" }), CFG.albumsFile);
-    await api("uploadfile", { folderid: S.appFolderId, filename: CFG.albumsFile, nopartial: 1 }, { body: fd });
+    for (let i = 0; i < n; i++) fd.append("f" + i, new Blob(["."]), String(i).padStart(5, "0") + "." + enc.slice(i * CHUNK, (i + 1) * CHUNK));
+    await api("uploadfile", { folderid: g.metadata.folderid, nopartial: 1 }, { body: fd });
+    // le marqueur de fin n'est écrit qu'une fois tous les morceaux en place
+    const fe = new FormData(); fe.append("f", new Blob(["."]), "end." + n);
+    await api("uploadfile", { folderid: g.metadata.folderid, nopartial: 1 }, { body: fe });
+    // suppression des anciennes versions (uniquement nos dossiers g… dans db)
+    const l = await api("listfolder", { folderid: S.dbFolderId });
+    for (const c of l.metadata.contents || [])
+      if (c.isfolder && c.ismine !== false && c.parentfolderid === S.dbFolderId && /^g[0-9a-z]+$/.test(c.name) && c.name < gen)
+        await api("deletefolderrecursive", { folderid: c.folderid }).catch(() => {});
   } finally {
     api._writeAllowed = false;
   }
@@ -734,17 +707,6 @@ async function showPhoto() {
   } catch { /* pas de miniature : on tentera l'original */ }
   if (my !== V.token) return;
   vImg.style.opacity = "1";
-  // L'original n'est chargé qu'ici, en plein écran, s'il est affichable et pas trop lourd.
-  if (IMG_EXT_BROWSER.test(it.name) && !(it.size > ORIGINAL_MAX_BYTES)) {
-    try {
-      const url = URL.createObjectURL(await fetchFileBlob(it.fileid, mimeOf(it.name)));
-      if (my !== V.token) { URL.revokeObjectURL(url); return; }
-      await loadImg(new Image(), url);
-      if (my !== V.token) { URL.revokeObjectURL(url); return; }
-      if (V.blobUrl) URL.revokeObjectURL(V.blobUrl);
-      V.blobUrl = url; vImg.src = url;
-    } catch {}
-  }
   if (my === V.token) $("#viewer-spinner").hidden = true;
   // pré-chargement des voisines
   for (const d of [1, -1]) {
@@ -769,16 +731,6 @@ function toggleSlideshow(on = !V.timer) {
 $("#v-prev").onclick = () => go(-1);
 $("#v-next").onclick = () => go(1);
 $("#v-close").onclick = closeViewer;
-$("#v-orig").onclick = async (e) => {
-  e.preventDefault();
-  const it = V.items[V.i]; if (!it) return;
-  toast("Téléchargement de l'original…");
-  try {
-    const url = URL.createObjectURL(await fetchFileBlob(it.fileid, mimeOf(it.name)));
-    const a = document.createElement("a"); a.href = url; a.download = it.name; document.body.append(a); a.click(); a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 60000);
-  } catch (err) { toast("Échec du téléchargement : " + err.message, true); }
-};
 $("#v-play").onclick = () => toggleSlideshow();
 $("#v-zoomin").onclick = () => zoomCenter(1.6);
 $("#v-zoomout").onclick = () => zoomCenter(1 / 1.6);

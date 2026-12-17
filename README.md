@@ -3,7 +3,9 @@
 Appli web statique (HTML/CSS/JS, sans serveur) pour parcourir des photos rangées dans pCloud sous forme d'albums.
 
 - Connexion OAuth 2.0 pCloud (flux implicite `response_type=token`, `state` anti-CSRF, serveur `api`/`eapi` détecté automatiquement). Le jeton reste dans le navigateur (localStorage) et est effacé de l'URL.
-- **Lecture seule sur les photos** : l'appli n'appelle que des méthodes de lecture (`listfolder`, `getthumbslinks`, `getfilelink`, `gettextfile`, `userinfo`). Les deux seules méthodes d'écriture (`createfolderifnotexists`, `uploadfile`) sont verrouillées dans le code et ne servent qu'à enregistrer `/Albums-app/albums.json` dans l'espace propre du compte connecté.
+- **Lecture seule sur les photos** : l'appli n'appelle que des méthodes de lecture (`listfolder`, `getthumbslinks`, `userinfo`). Les méthodes d'écriture (`createfolderifnotexists`, `createfolder`, `uploadfile`, `deletefolderrecursive`) sont verrouillées dans le code et n'agissent que dans `/Albums-app/db` du compte connecté.
+- **Stockage des albums** : pCloud interdit aux applis web de lire le contenu d'un fichier (`gettextfile`, `getfilelink`, `getzip` et liens publics renvoient 1000 ou 7010). Le JSON des albums est donc encodé en base64url et découpé dans les *noms* de petits fichiers : `/Albums-app/db/g<horodatage>/00000.<morceau>`, …, `end.<nombre>`. Chaque enregistrement écrit une nouvelle version puis supprime les anciennes. Ne pas modifier ce dossier à la main.
+- La visionneuse affiche la miniature pCloud la plus grande (2048×1024) : l'original n'est pas accessible depuis une appli web.
 - Un album = un ou plusieurs dossiers (dynamiques, avec ou sans sous-dossiers) + une sélection libre de photos − des photos masquées. Titre, description, couverture, tri.
 - Accueil en mosaïque, grille triable (date/nom), visionneuse plein écran (← → Échap, espace = diaporama, + − 0 = zoom, molette, double-clic, glisser et pincer sur mobile), mode édition, explorateur des dossiers pCloud.
 
@@ -26,7 +28,7 @@ python3 -m http.server 8000
 ```
 puis ouvrir http://localhost:8000/.
 
-## Format de albums.json
+## Format des données (JSON encodé dans /Albums-app/db)
 
 ```json
 { "version": 1, "albums": [ {
