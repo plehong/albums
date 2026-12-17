@@ -14,7 +14,7 @@ const LS = {
 };
 const WRITE_METHODS = new Set(["createfolderifnotexists", "uploadfile"]);
 const IMG_EXT_BROWSER = /\.(jpe?g|png|gif|webp|avif|bmp)$/i;
-const ORIGINAL_MAX_BYTES = 30 * 1024 * 1024;
+const ORIGINAL_MAX_BYTES = 20 * 1024 * 1024;
 const THUMB_GRID = "400x400";
 const THUMB_LARGE = "2048x1024";
 
@@ -182,10 +182,36 @@ async function flushThumbs() {
   }
 }
 
-async function originalUrl(fileid) {
-  const r = await api("getfilelink", { fileid });
-  return "https://" + r.hosts[0] + r.path;
+/* --- Contenu d'un fichier ---
+ * pCloud interdit getfilelink et gettextfile aux applis web (referer limité à pcloud.com).
+ * getzip, lui, est accepté : on télécharge un zip d'un seul fichier et on le décompresse ici. */
+async function fetchFileBlob(fileid, type = "") {
+  const res = await api("getzip", { fileids: String(fileid) }, { raw: true });
+  const buf = await res.arrayBuffer();
+  const u8 = new Uint8Array(buf);
+  if (!(u8[0] === 0x50 && u8[1] === 0x4b)) {           // pas un zip : réponse d'erreur JSON
+    let j; try { j = JSON.parse(new TextDecoder().decode(u8)); } catch { throw new Error("réponse inattendue de pCloud"); }
+    throw new ApiError(j.result, j.error);
+  }
+  const dv = new DataView(buf);
+  let eocd = -1;
+  for (let i = buf.byteLength - 22; i >= Math.max(0, buf.byteLength - 65557); i--)
+    if (dv.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
+  if (eocd < 0) throw new Error("zip illisible");
+  const cd = dv.getUint32(eocd + 16, true);
+  const method = dv.getUint16(cd + 10, true);
+  const csize = dv.getUint32(cd + 20, true);
+  const loc = dv.getUint32(cd + 42, true);
+  const start = loc + 30 + dv.getUint16(loc + 26, true) + dv.getUint16(loc + 28, true);
+  const data = new Blob([u8.subarray(start, start + csize)]);
+  if (method === 0) return new Blob([data], { type });
+  if (method !== 8) throw new Error("compression zip non gérée (" + method + ")");
+  const out = await new Response(data.stream().pipeThrough(new DecompressionStream("deflate-raw"))).blob();
+  return new Blob([out], { type });
 }
+
+const MIME = { jpg: "image/jpeg", jpeg: "image/jpeg", png: "image/png", gif: "image/gif", webp: "image/webp", avif: "image/avif", bmp: "image/bmp" };
+const mimeOf = (name) => MIME[(name.split(".").pop() || "").toLowerCase()] || "application/octet-stream";
 
 /* ------------------------------------------------------------------ */
 /* albums.json : seul fichier lu ET écrit                              */
@@ -194,15 +220,18 @@ async function originalUrl(fileid) {
 const albumsPath = () => CFG.appFolder.replace(/\/$/, "") + "/" + CFG.albumsFile;
 
 async function loadAlbums() {
-  // gettextfile n'accepte pas toujours les jetons OAuth : on passe par un lien de téléchargement.
   let data = null;
   try {
-    const link = await api("getfilelink", { path: albumsPath() });
-    const res = await fetch("https://" + link.hosts[0] + link.path, { cache: "no-store" });
-    if (!res.ok) throw new Error("téléchargement impossible (" + res.status + ")");
-    try { data = JSON.parse(await res.text()); } catch { throw new Error("albums.json illisible (JSON invalide)"); }
+    const r = await api("listfolder", { path: CFG.appFolder });
+    if (r.metadata.ismine === false) throw new Error("le dossier de l'appli n'appartient pas à ce compte");
+    S.appFolderId = r.metadata.folderid;
+    const f = (r.metadata.contents || []).find((c) => !c.isfolder && c.name === CFG.albumsFile);
+    if (f) {
+      const text = await (await fetchFileBlob(f.fileid)).text();
+      try { data = JSON.parse(text); } catch { throw new Error("albums.json illisible (JSON invalide)"); }
+    }
   } catch (e) {
-    if (!(e instanceof ApiError && [2002, 2005, 2009].includes(e.code))) throw e; // pas encore créé : normal
+    if (!(e instanceof ApiError && [2002, 2005].includes(e.code))) throw e; // dossier pas encore créé : normal
   }
   S.data = data && Array.isArray(data.albums) ? data : { version: 1, albums: [] };
 }
@@ -658,8 +687,6 @@ async function showPhoto() {
   $("#viewer-caption").textContent = `${V.i + 1} / ${V.items.length} · ${it.name}${it.date ? " · " + fmtDate(it.date) : ""}`;
   $("#viewer-spinner").hidden = false;
   vImg.style.opacity = ".4";
-  const origLink = $("#v-orig");
-  origLink.removeAttribute("href");
   try {
     const u = await thumbUrl(it.fileid, THUMB_LARGE);
     if (my !== V.token) return;
@@ -667,17 +694,17 @@ async function showPhoto() {
   } catch { /* pas de miniature : on tentera l'original */ }
   if (my !== V.token) return;
   vImg.style.opacity = "1";
-  // L'original n'est chargé qu'ici, en plein écran, et seulement s'il est affichable par le navigateur.
-  try {
-    const ou = await originalUrl(it.fileid);
-    if (my !== V.token) return;
-    origLink.href = ou;
-    if (IMG_EXT_BROWSER.test(it.name) && !(it.size > ORIGINAL_MAX_BYTES)) {
-      const pre = new Image();
-      await loadImg(pre, ou);
-      if (my === V.token) vImg.src = ou;
-    } else if (!vImg.getAttribute("src")) { vImg.src = ou; }
-  } catch {}
+  // L'original n'est chargé qu'ici, en plein écran, s'il est affichable et pas trop lourd.
+  if (IMG_EXT_BROWSER.test(it.name) && !(it.size > ORIGINAL_MAX_BYTES)) {
+    try {
+      const url = URL.createObjectURL(await fetchFileBlob(it.fileid, mimeOf(it.name)));
+      if (my !== V.token) { URL.revokeObjectURL(url); return; }
+      await loadImg(new Image(), url);
+      if (my !== V.token) { URL.revokeObjectURL(url); return; }
+      if (V.blobUrl) URL.revokeObjectURL(V.blobUrl);
+      V.blobUrl = url; vImg.src = url;
+    } catch {}
+  }
   if (my === V.token) $("#viewer-spinner").hidden = true;
   // pré-chargement des voisines
   for (const d of [1, -1]) {
@@ -702,6 +729,16 @@ function toggleSlideshow(on = !V.timer) {
 $("#v-prev").onclick = () => go(-1);
 $("#v-next").onclick = () => go(1);
 $("#v-close").onclick = closeViewer;
+$("#v-orig").onclick = async (e) => {
+  e.preventDefault();
+  const it = V.items[V.i]; if (!it) return;
+  toast("Téléchargement de l'original…");
+  try {
+    const url = URL.createObjectURL(await fetchFileBlob(it.fileid, mimeOf(it.name)));
+    const a = document.createElement("a"); a.href = url; a.download = it.name; document.body.append(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+  } catch (err) { toast("Échec du téléchargement : " + err.message, true); }
+};
 $("#v-play").onclick = () => toggleSlideshow();
 $("#v-zoomin").onclick = () => zoomCenter(1.6);
 $("#v-zoomout").onclick = () => zoomCenter(1 / 1.6);
