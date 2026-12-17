@@ -45,7 +45,7 @@ function login() {
   if (!id) return settingsDialog();
   const state = uid() + uid();
   sessionStorage.setItem(LS.state, state);
-  const q = new URLSearchParams({ client_id: id, response_type: "token", redirect_uri: redirectUri(), state });
+  const q = new URLSearchParams({ client_id: id, response_type: "token", redirect_uri: redirectUri(), state, force_reapprove: "1" });
   location.assign("https://my.pcloud.com/oauth2/authorize?" + q);
 }
 
