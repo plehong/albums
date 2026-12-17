@@ -89,7 +89,7 @@ async function api(method, params = {}, { body, raw } = {}) {
   const json = await res.json();
   if (json.result !== 0) {
     if ([2094, 2095].includes(json.result)) { toast("Session expirée, reconnectez-vous.", true); logout(); }
-    throw new ApiError(json.result, json.error);
+    const err = new ApiError(json.result, json.error); err.method = method; throw err;
   }
   return json;
 }
@@ -191,7 +191,7 @@ async function fetchFileBlob(fileid, type = "") {
   const u8 = new Uint8Array(buf);
   if (!(u8[0] === 0x50 && u8[1] === 0x4b)) {           // pas un zip : réponse d'erreur JSON
     let j; try { j = JSON.parse(new TextDecoder().decode(u8)); } catch { throw new Error("réponse inattendue de pCloud"); }
-    throw new ApiError(j.result, j.error);
+    const err = new ApiError(j.result, j.error); err.method = "getzip"; throw err;
   }
   const dv = new DataView(buf);
   let eocd = -1;
@@ -814,7 +814,11 @@ async function route() {
     view.innerHTML = `<div class="loading">Chargement des albums…</div>`;
     try { await loadAlbums(); }
     catch (e) {
-      view.innerHTML = `<p class="empty">Impossible de lire ${esc(albumsPath())}&nbsp;: ${esc(e.message)}${e.code ? " (code " + e.code + ")" : ""}<br><br><button class="btn" id="relog">Se reconnecter</button></p>`;
+      let who = "?";
+      try { who = (await api("userinfo")).email; } catch (e2) { who = "jeton refusé (" + e2.code + ")"; }
+      view.innerHTML = `<p class="empty">Impossible de lire ${esc(albumsPath())}&nbsp;: ${esc(e.message)}${e.code ? " (code " + e.code + ")" : ""}
+        <br><small>méthode ${esc(e.method || "?")} · serveur ${esc(S.host)} · compte ${esc(who)}</small>
+        <br><br><button class="btn" id="relog">Se reconnecter</button></p>`;
       $("#relog").onclick = logout;
       return;
     }
