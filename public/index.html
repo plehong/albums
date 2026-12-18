@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' https: data: blob:; connect-src https://*.pcloud.com https://*.pcloud.link; base-uri 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' https: data: blob:; connect-src 'self' https://api.pcloud.com https://eapi.pcloud.com; base-uri 'none'">
   <meta name="referrer" content="no-referrer">
   <title>Albums photo</title>
   <link rel="stylesheet" href="style.css?v=2">
@@ -35,6 +35,7 @@
         <button type="button" class="vbtn small" id="v-zoomout" title="Zoom arrière (-)">−</button>
         <button type="button" class="vbtn small" id="v-zoomin" title="Zoom avant (+)">+</button>
         <button type="button" class="vbtn small" id="v-play" title="Diaporama (espace)">▶</button>
+        <button type="button" class="vbtn small" id="v-orig" title="Télécharger l'original">⤓</button>
         <button type="button" class="vbtn small" id="v-close" title="Fermer (Échap)">✕</button>
       </span>
     </div>
@@ -44,6 +45,6 @@
   <div class="toast" id="toast" hidden></div>
 
   <script src="config.js?v=2"></script>
-  <script src="app.js?v=8"></script>
+  <script src="app.js?v=9"></script>
 </body>
 </html>

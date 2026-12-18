@@ -2,19 +2,26 @@
 
 Appli web statique (HTML/CSS/JS, sans serveur) pour parcourir des photos rangées dans pCloud sous forme d'albums.
 
-- Connexion OAuth 2.0 pCloud (flux implicite `response_type=token`, `state` anti-CSRF, serveur `api`/`eapi` détecté automatiquement). Le jeton reste dans le navigateur (localStorage) et est effacé de l'URL.
-- **Lecture seule sur les photos** : l'appli n'appelle que des méthodes de lecture (`listfolder`, `getthumbslinks`, `userinfo`). Les méthodes d'écriture (`createfolderifnotexists`, `createfolder`, `uploadfile`, `deletefolderrecursive`) sont verrouillées dans le code et n'agissent que dans `/Albums-app/db` du compte connecté.
-- **Stockage des albums** : pCloud interdit aux applis web de lire le contenu d'un fichier (`gettextfile`, `getfilelink`, `getzip` et liens publics renvoient 1000 ou 7010). Le JSON des albums est donc encodé en base64url et découpé dans les *noms* de petits fichiers : `/Albums-app/db/g<horodatage>/00000.<morceau>`, …, `end.<nombre>`. Chaque enregistrement écrit une nouvelle version puis supprime les anciennes. Ne pas modifier ce dossier à la main.
-- La visionneuse affiche la miniature pCloud la plus grande (2048×1024) : l'original n'est pas accessible depuis une appli web.
-- Un album = un ou plusieurs dossiers (dynamiques, avec ou sans sous-dossiers) + une sélection libre de photos − des photos masquées. Titre, description, couverture, tri.
-- Accueil en mosaïque, grille triable (date/nom), visionneuse plein écran (← → Échap, espace = diaporama, + − 0 = zoom, molette, double-clic, glisser et pincer sur mobile), mode édition, explorateur des dossiers pCloud.
+Hébergée sur Cloudflare Workers : https://albums.phuc-lehong.workers.dev/
+
+- `public/` : l'appli (HTML/CSS/JS), servie telle quelle.
+- `worker/index.js` : petit intermédiaire pCloud sous `/api/*`. pCloud refuse aux pages web (Referer) toute lecture du contenu d'un fichier ; le Worker fait ces appels côté serveur avec le jeton que lui transmet le navigateur, sans rien stocker.
+  - `GET /api/albums`, `PUT /api/albums` : lit / remplace `/Albums-app/albums.json` (seule écriture, refusée si le dossier n'appartient pas au compte connecté) ;
+  - `GET /api/photo?id=…` : original d'une photo (lecture seule).
+- Connexion OAuth 2.0 pCloud (flux implicite, `state` anti-CSRF, serveur `api`/`eapi` détecté). Le jeton reste dans le navigateur.
+- Le navigateur appelle directement pCloud pour les lectures permises (`listfolder`, `getthumbslinks`, `userinfo`) et n'appelle aucune méthode d'écriture.
+- Un album = dossiers (dynamiques) + sélection libre − photos masquées ; titre, description, couverture, tri. Visionneuse plein écran (clavier, glisser, pincer, molette, diaporama, ⤓ original).
+
+## Déploiement
+
+Le Worker `albums` est relié à ce dépôt (Workers & Pages → albums → Settings → Builds) : chaque push sur `main` est redéployé (`npx wrangler deploy`, config `wrangler.jsonc`).
 
 ## Déclarer l'appli chez pCloud (une seule fois)
 
 1. Se connecter sur https://my.pcloud.com **avec le compte dédié à l'appli** (le 2e compte), puis ouvrir https://docs.pcloud.com/my_apps/.
 2. Créer une nouvelle appli (« New app »), nom libre, ex. « Albums ».
 3. Dans les réglages de l'appli, ajouter l'adresse de redirection (Redirect URI) **exactement** :
-   `https://plehong.github.io/albums/` (avec la barre finale).
+   `https://albums.phuc-lehong.workers.dev/` (avec la barre finale).
    Pour tester en local, ajouter aussi `http://localhost:8000/`.
 4. Copier le **Client ID** (le Client secret ne sert pas et ne doit jamais être mis ici).
 5. Le mettre dans `config.js` (`clientId: "..."`), ou le saisir directement dans l'appli (bouton Réglages de l'écran de connexion).
@@ -24,11 +31,11 @@ Le dossier partagé doit avoir été **accepté** par le 2e compte (invitation d
 ## Tester en local
 
 ```
-python3 -m http.server 8000
+npx wrangler dev
 ```
-puis ouvrir http://localhost:8000/.
+puis ouvrir http://localhost:8787/ (ajouter cette adresse aux Redirect URIs pCloud).
 
-## Format des données (JSON encodé dans /Albums-app/db)
+## Format de albums.json
 
 ```json
 { "version": 1, "albums": [ {

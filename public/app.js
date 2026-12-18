@@ -1,9 +1,9 @@
-/* Albums photo au-dessus de pCloud — appli 100 % navigateur.
+/* Albums photo au-dessus de pCloud.
  *
- * Règle de sécurité : l'appli ne fait que des LECTURES sur les photos. Les seules méthodes
- * d'écriture (createfolderifnotexists, createfolder, uploadfile, deletefolderrecursive) sont
- * verrouillées et n'agissent que dans /Albums-app/db, après vérification que ce dossier
- * appartient au compte connecté (ismine).
+ * Le navigateur parle directement à pCloud pour les LECTURES permises aux pages web
+ * (listfolder, getthumbslinks, userinfo). Ce qui est interdit aux pages web (lire albums.json,
+ * lire un original) et la seule écriture (albums.json) passent par l'intermédiaire /api/*
+ * (worker/index.js). Aucune méthode d'écriture n'est appelée directement d'ici.
  */
 "use strict";
 
@@ -12,15 +12,16 @@ const CFG = Object.assign({ clientId: "", appFolder: "/Albums-app", albumsFile: 
 const LS = {
   token: "albums.token", host: "albums.host", clientId: "albums.clientId", state: "albums.oauthState",
 };
-const WRITE_METHODS = new Set(["createfolderifnotexists", "createfolder", "uploadfile", "deletefolderrecursive"]);
+const WRITE_METHODS = new Set(["createfolderifnotexists", "createfolder", "uploadfile", "deletefile", "deletefolder", "deletefolderrecursive", "renamefile", "renamefolder", "copyfile", "copyfolder"]);
 const THUMB_GRID = "400x400";
+const IMG_EXT_BROWSER = /\.(jpe?g|png|gif|webp|avif|bmp)$/i;
+const ORIGINAL_MAX_BYTES = 25 * 1024 * 1024;
 const THUMB_LARGE = "2048x1024";
 
 const S = {
   token: localStorage.getItem(LS.token),
   host: localStorage.getItem(LS.host) || "api.pcloud.com",
   data: null,            // contenu de albums.json
-  dbFolderId: null,
   folders: new Map(),    // folderid -> metadata (sans contenu)
   listing: new Map(),    // "folderid|recursive" -> Promise<images[]>
   resolved: new Map(),   // albumId -> Promise<items[]>
@@ -80,7 +81,7 @@ class ApiError extends Error {
 }
 
 async function api(method, params = {}, { body, raw } = {}) {
-  if (WRITE_METHODS.has(method) && !api._writeAllowed) throw new Error("Écriture interdite hors albums.json");
+  if (WRITE_METHODS.has(method)) throw new Error("Écriture directe interdite");
   const q = new URLSearchParams({ ...params, access_token: S.token });
   const res = await fetch(`https://${S.host}/${method}?${q}`, body ? { method: "POST", body } : {});
   if (raw) return res;
@@ -91,7 +92,6 @@ async function api(method, params = {}, { body, raw } = {}) {
   }
   return json;
 }
-api._writeAllowed = false;
 
 async function folderMeta(folderid) {
   if (S.folders.has(folderid)) return S.folders.get(folderid);
@@ -181,90 +181,40 @@ async function flushThumbs() {
 }
 
 /* ------------------------------------------------------------------ */
-/* Albums : seul contenu écrit, dans /Albums-app/db                              */
+/* Albums : /Albums-app/albums.json, lu et écrit par l'intermédiaire   */
+/* (Worker, /api/*), car pCloud interdit ces lectures aux pages web.   */
 /* ------------------------------------------------------------------ */
 
-const albumsPath = () => CFG.appFolder.replace(/\/$/, "") + "/db";
+const albumsPath = () => CFG.appFolder.replace(/\/$/, "") + "/" + CFG.albumsFile;
+const proxyHeaders = () => ({ Authorization: "Bearer " + S.token, "X-Pcloud-Host": S.host });
 
-/* Stockage des albums.
- * pCloud interdit aux applis web toute lecture du CONTENU d'un fichier (gettextfile, getfilelink,
- * getzip, liens publics). Seul le listing des dossiers est permis. Le JSON des albums est donc
- * encodé (base64url) et découpé dans les NOMS de petits fichiers, rangés dans un dossier par
- * version : /Albums-app/db/g<horodatage>/<n°>.<morceau>, plus un marqueur end.<nombre>.
- * À chaque enregistrement on écrit une nouvelle version complète, puis on supprime les anciennes. */
-const DB_DIR = () => CFG.appFolder.replace(/\/$/, "") + "/db";
-const CHUNK = 120;
-const b64u = {
-  enc(str) {
-    const bytes = new TextEncoder().encode(str);
-    let bin = ""; for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
-    return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-  },
-  dec(s) {
-    const bin = atob(s.replace(/-/g, "+").replace(/_/g, "/"));
-    return new TextDecoder().decode(Uint8Array.from(bin, (c) => c.charCodeAt(0)));
-  },
-};
-
-function decodeGeneration(folder) {
-  const files = (folder.contents || []).filter((c) => !c.isfolder).map((c) => c.name);
-  const end = files.find((n) => /^end\.\d+$/.test(n));
-  if (!end) return null;
-  const count = Number(end.split(".")[1]);
-  const parts = new Map();
-  for (const n of files) { const m = /^(\d{5})\.([A-Za-z0-9_-]+)$/.exec(n); if (m) parts.set(Number(m[1]), m[2]); }
-  let str = "";
-  for (let i = 0; i < count; i++) { if (!parts.has(i)) return null; str += parts.get(i); }
-  return JSON.parse(b64u.dec(str));
+async function proxy(path, init = {}) {
+  const res = await fetch(path, { ...init, headers: { ...proxyHeaders(), ...(init.headers || {}) } });
+  if (res.ok) return res;
+  let j = {}; try { j = await res.json(); } catch {}
+  const e = new ApiError(j.result ?? res.status, j.error || "Erreur " + res.status);
+  e.method = j.method || path;
+  throw e;
 }
 
 async function loadAlbums() {
-  let data = null;
-  try {
-    const r = await api("listfolder", { path: DB_DIR(), recursive: 1 });
-    if (r.metadata.ismine === false) throw new Error("le dossier de l'appli n'appartient pas à ce compte");
-    S.dbFolderId = r.metadata.folderid;
-    const gens = (r.metadata.contents || []).filter((c) => c.isfolder && /^g[0-9a-z]+$/.test(c.name))
-      .sort((x, y) => (x.name < y.name ? 1 : -1));
-    for (const g of gens) { try { data = decodeGeneration(g); } catch { data = null; } if (data) break; }
-  } catch (e) {
-    if (!(e instanceof ApiError && [2002, 2005].includes(e.code))) throw e; // pas encore créé : normal
-  }
+  const data = await (await proxy("/api/albums", { cache: "no-store" })).json();
   S.data = data && Array.isArray(data.albums) ? data : { version: 1, albums: [] };
 }
 
 let saving = Promise.resolve();
-function saveAlbums() { saving = saving.catch(() => {}).then(doSave); return saving; }
+function saveAlbums() {
+  saving = saving.catch(() => {}).then(async () => {
+    S.data.updated = new Date().toISOString();
+    await proxy("/api/albums", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(S.data) });
+  });
+  return saving;
+}
 
-async function doSave() {
-  S.data.updated = new Date().toISOString();
-  api._writeAllowed = true;
-  try {
-    if (S.dbFolderId == null) {
-      const r = await api("createfolderifnotexists", { path: CFG.appFolder });
-      if (r.metadata.ismine === false) throw new Error("Le dossier de l'appli n'appartient pas à ce compte : écriture refusée.");
-      const d = await api("createfolderifnotexists", { folderid: r.metadata.folderid, name: "db" });
-      if (d.metadata.ismine === false) throw new Error("Dossier db étranger : écriture refusée.");
-      S.dbFolderId = d.metadata.folderid;
-    }
-    const enc = b64u.enc(JSON.stringify(S.data));
-    const n = Math.ceil(enc.length / CHUNK);
-    const gen = "g" + Date.now().toString(36).padStart(9, "0");
-    const g = await api("createfolder", { folderid: S.dbFolderId, name: gen });
-    const fd = new FormData();
-    for (let i = 0; i < n; i++) fd.append("f" + i, new Blob(["."]), String(i).padStart(5, "0") + "." + enc.slice(i * CHUNK, (i + 1) * CHUNK));
-    await api("uploadfile", { folderid: g.metadata.folderid, nopartial: 1 }, { body: fd });
-    // le marqueur de fin n'est écrit qu'une fois tous les morceaux en place
-    const fe = new FormData(); fe.append("f", new Blob(["."]), "end." + n);
-    await api("uploadfile", { folderid: g.metadata.folderid, nopartial: 1 }, { body: fe });
-    // suppression des anciennes versions (uniquement nos dossiers g… dans db)
-    const l = await api("listfolder", { folderid: S.dbFolderId });
-    for (const c of l.metadata.contents || [])
-      if (c.isfolder && c.ismine !== false && c.parentfolderid === S.dbFolderId && /^g[0-9a-z]+$/.test(c.name) && c.name < gen)
-        await api("deletefolderrecursive", { folderid: c.folderid }).catch(() => {});
-  } finally {
-    api._writeAllowed = false;
-  }
+/** Original d'une photo, via l'intermédiaire. Renvoie une URL blob: (à libérer). */
+async function originalBlobUrl(fileid) {
+  const res = await proxy("/api/photo?id=" + encodeURIComponent(fileid));
+  return URL.createObjectURL(await res.blob());
 }
 
 async function commit(msg) {
@@ -707,6 +657,17 @@ async function showPhoto() {
   } catch { /* pas de miniature : on tentera l'original */ }
   if (my !== V.token) return;
   vImg.style.opacity = "1";
+  // L'original n'est chargé qu'ici, en plein écran, s'il est affichable et pas trop lourd.
+  if (IMG_EXT_BROWSER.test(it.name) && !(it.size > ORIGINAL_MAX_BYTES)) {
+    try {
+      const url = await originalBlobUrl(it.fileid);
+      if (my !== V.token) { URL.revokeObjectURL(url); return; }
+      await loadImg(new Image(), url);
+      if (my !== V.token) { URL.revokeObjectURL(url); return; }
+      if (V.blobUrl) URL.revokeObjectURL(V.blobUrl);
+      V.blobUrl = url; vImg.src = url;
+    } catch {}
+  }
   if (my === V.token) $("#viewer-spinner").hidden = true;
   // pré-chargement des voisines
   for (const d of [1, -1]) {
@@ -731,6 +692,15 @@ function toggleSlideshow(on = !V.timer) {
 $("#v-prev").onclick = () => go(-1);
 $("#v-next").onclick = () => go(1);
 $("#v-close").onclick = closeViewer;
+$("#v-orig").onclick = async () => {
+  const it = V.items[V.i]; if (!it) return;
+  toast("Téléchargement de l'original…");
+  try {
+    const url = await originalBlobUrl(it.fileid);
+    const a = document.createElement("a"); a.href = url; a.download = it.name; document.body.append(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+  } catch (err) { toast("Échec du téléchargement : " + err.message, true); }
+};
 $("#v-play").onclick = () => toggleSlideshow();
 $("#v-zoomin").onclick = () => zoomCenter(1.6);
 $("#v-zoomout").onclick = () => zoomCenter(1 / 1.6);
